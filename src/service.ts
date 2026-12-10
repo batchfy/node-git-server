@@ -8,10 +8,7 @@ import { HttpDuplex } from "./http-duplex.js"
 import type { ServiceString } from "./types.js"
 import { packSideband } from "./util.js"
 
-const headerRegex: Record<string, string> = {
-    "receive-pack": "([0-9a-fA-F]+) ([0-9a-fA-F]+) refs/(heads|tags)/(.*?)( |00|\\u0000)|^(0000)$",
-    "upload-pack": "^\\S+ ([0-9a-fA-F]+)",
-}
+const uploadPackHeader = "^\\S+ ([0-9a-fA-F]+)"
 
 const decoder: Record<string, () => Duplex> = {
     gzip: () => createGunzip(),
@@ -34,6 +31,48 @@ export interface RefUpdate {
     commit: string
 }
 
+/**
+ * Splits `buf` into pkt-line payloads up to the first flush-pkt. Returns undefined while that flush has not
+ * arrived yet; a malformed length ends the list early, leaving git to reject the request.
+ */
+function pktLines(buf: Buffer): Buffer[] | undefined {
+    const lines: Buffer[] = []
+    for (let i = 0; i + 4 <= buf.length;) {
+        const len = parseInt(buf.toString("latin1", i, i + 4), 16)
+        if (len === 0 || !(len >= 4)) return lines
+        if (i + len > buf.length) return undefined
+        lines.push(buf.subarray(i + 4, i + len))
+        i += len
+    }
+    return undefined
+}
+
+/**
+ * The branch and tag updates of a receive-pack request's command list (`<old> <new> <ref>`, the first one
+ * followed by `\0<capabilities>`), or undefined until the whole list has arrived.
+ */
+function parseCommands(buf: Buffer): RefUpdate[] | undefined {
+    return pktLines(buf)?.flatMap((line) => {
+        const m = /^([0-9a-f]+) ([0-9a-f]+) (refs\/(?:heads|tags)\/[^\0\n]+)/.exec(line.toString("utf8"))
+        return m ? [{ ref: m[3], last: m[1], commit: m[2] }] : []
+    })
+}
+
+/**
+ * The refs git-receive-pack's report-status says it updated (`ok <ref>` lines), read from its whole output,
+ * with or without side-band. Empty when the client asked for no report.
+ */
+function reportedRefs(out: Buffer): Set<string> {
+    // Under side-band every payload starts with its band (1 = the report, itself pkt-lines; 2/3 = progress and
+    // errors, which may come first); a plain report starts with "unpack".
+    const outer = pktLines(out) ?? []
+    const sideband = outer.length > 0 && outer[0][0] <= 3
+    const report = sideband
+        ? (pktLines(Buffer.concat(outer.filter((l) => l[0] === 1).map((l) => l.subarray(1)))) ?? [])
+        : outer
+    return new Set(report.map((l) => /^ok (\S+)/.exec(l.toString("utf8"))?.[1]).filter((r) => r !== undefined))
+}
+
 export class Service extends HttpDuplex {
     status: string
     override repo: string
@@ -48,6 +87,8 @@ export class Service extends HttpDuplex {
     update: RefUpdate | undefined
     /** Every ref update in the request, in order — `update`/`last`/`commit` only hold the latest one. */
     updates: RefUpdate[]
+    /** The `updates` git reports it applied, set when git-receive-pack exits (a declined ref is left out). */
+    applied: RefUpdate[]
     evName: string | undefined
     username: string | undefined
 
@@ -60,14 +101,13 @@ export class Service extends HttpDuplex {
     constructor(opts: ServiceOptions, req: http.IncomingMessage, res: http.ServerResponse) {
         super(req, res)
 
-        let data = ""
-
         this.status = "pending"
         this.repo = opts.repo
         this.service = opts.service
         this.cwd = opts.cwd
         this.logs = []
         this.updates = []
+        this.applied = []
 
         // buffers the request body until the service is accepted, then replays it to git
         const buffered = new PassThrough()
@@ -95,44 +135,45 @@ export class Service extends HttpDuplex {
             }
         }
 
-        ts.once("data", (chunk: Buffer | string) => {
-            data += chunk
-
-            const ops = data.match(new RegExp(headerRegex[this.service], "gi"))
-            if (!ops) return
-            data = ""
-
-            for (const op of ops) {
-                const m = op.match(new RegExp(headerRegex[this.service]))
-                if (!m) continue
-
-                if (this.service === "receive-pack") {
-                    // The greedy first group also swallows the line's 4-hex pkt-line length prefix
-                    // (m[3] is unset only for the bare "0000" flush alternative).
-                    this.last = m[3] ? m[1].slice(-m[2].length) : m[1]
-                    this.commit = m[2]
-                    this.update = m[3]
-                        ? { ref: `refs/${m[3]}/${m[4]}`, last: this.last, commit: this.commit }
-                        : undefined
-                    if (this.update) this.updates.push(this.update)
-
-                    if (m[3] === "heads") {
-                        this.branch = m[4]
+        if (this.service === "receive-pack") {
+            // The command list may span several chunks, so wait for its closing flush-pkt before parsing.
+            let head = Buffer.alloc(0)
+            const onData = (chunk: Buffer) => {
+                head = Buffer.concat([head, chunk])
+                const updates = parseCommands(head)
+                if (!updates) return
+                ts.off("data", onData)
+                this.updates = updates
+                for (const update of updates) {
+                    this.update = update
+                    this.last = update.last
+                    this.commit = update.commit
+                    const name = update.ref.replace(/^refs\/(heads|tags)\//, "")
+                    if (update.ref.startsWith("refs/heads/")) {
+                        this.branch = name
                         this.evName = "push"
                     } else {
-                        this.version = m[4]
+                        this.version = name
                         this.evName = "tag"
                     }
-                    this.emit("header", this.update)
-                } else if (this.service === "upload-pack") {
-                    this.commit = m[1]
-                    this.evName = "fetch"
-                    this.emit("header", {
-                        commit: this.commit,
-                    })
+                    this.emit("header", update)
+                }
+                // A list with no branch or tag still needs a header, or the request is never accepted.
+                if (updates.length === 0) {
+                    this.evName = "tag"
+                    this.emit("header", undefined)
                 }
             }
-        })
+            ts.on("data", onData)
+        } else {
+            ts.once("data", (chunk: Buffer | string) => {
+                const m = String(chunk).match(new RegExp(uploadPackHeader))
+                if (!m) return
+                this.commit = m[1]
+                this.evName = "fetch"
+                this.emit("header", { commit: this.commit })
+            })
+        }
 
         this.once("accept", () => {
             process.nextTick(() => {
@@ -187,7 +228,15 @@ export class Service extends HttpDuplex {
                 buffered.pipe(ps.stdin)
                 buffered.resume()
 
-                ps.on("close", (code: number | null) => this.emit("exit", code))
+                // git-receive-pack's output is just its report (and progress), so keep it to read the report.
+                const out: Buffer[] = []
+                if (this.service === "receive-pack") ps.stdout.on("data", (chunk: Buffer) => out.push(chunk))
+
+                ps.on("close", (code: number | null) => {
+                    const ok = reportedRefs(Buffer.concat(out))
+                    this.applied = this.updates.filter((u) => ok.has(u.ref))
+                    this.emit("exit", code)
+                })
             })
         })
 

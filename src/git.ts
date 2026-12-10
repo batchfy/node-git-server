@@ -2,16 +2,13 @@ import fs from "node:fs"
 import path from "node:path"
 import http, { type ServerOptions } from "node:http"
 import https from "node:https"
-import { execFile, spawn } from "node:child_process"
+import { spawn } from "node:child_process"
 import { EventEmitter } from "node:events"
-import { promisify } from "node:util"
 
 import { HttpDuplex } from "./http-duplex.js"
 import { parseGitName, createAction, infoResponse, basicAuth, noCache } from "./util.js"
 import type { RefUpdate } from "./service.js"
 import type { ServiceString } from "./types.js"
-
-const execFileAsync = promisify(execFile)
 
 const services: ServiceString[] = ["upload-pack", "receive-pack"]
 
@@ -35,6 +32,8 @@ export type AuthenticateCallback = (error?: Error) => void | Promise<void>
 /**
  * The in-process counterpart of git's `post-receive` hook: runs once per `git push` (branches and
  * tags alike) after the repo's refs have moved, with the `(last, commit, ref)` updates it applied.
+ * The updates are the ones git's own report-status says it applied, so a push from a client that asks for
+ * no report (every git, libgit2, JGit and isomorphic-git client asks) does not call it.
  * The client is not kept waiting on it, so it may be slow. It is fail-tolerant: a throw or rejection
  * only logs a warning — the push has already landed and the server keeps serving.
  */
@@ -162,27 +161,6 @@ export interface GitEvents {
      *
      **/
     on(event: "head", listener: (head: HeadData) => void): this
-}
-
-/**
- * The subset of `updates` that the repo's refs now reflect. git-receive-pack exits 0 even when it
- * declines a ref (a non-fast-forward under `receive.denyNonFastForwards`, a failing hook), so the
- * refs are read back rather than trusting the request. Like git-receive-pack itself, a `dir` that
- * does not exist is retried with a `.git` suffix (a push to `/doom` lands in `doom.git`).
- */
-async function appliedUpdates(dir: string, updates: RefUpdate[]): Promise<RefUpdate[]> {
-    const cwd = await fs.promises.access(dir).then(
-        () => dir,
-        () => `${dir}.git`
-    )
-    const { stdout } = await execFileAsync("git", ["for-each-ref", "--format=%(objectname) %(refname)"], { cwd })
-    const refs = new Map(
-        stdout
-            .split("\n")
-            .filter(Boolean)
-            .map((line) => line.split(" ").reverse() as [string, string])
-    )
-    return updates.filter((u) => (/^0+$/.test(u.commit) ? !refs.has(u.ref) : refs.get(u.ref) === u.commit))
 }
 
 export class Git extends EventEmitter implements GitEvents {
@@ -492,11 +470,11 @@ export class Git extends EventEmitter implements GitEvents {
                 const postReceive = this.postReceive
                 if (postReceive && service === "receive-pack") {
                     action.once("exit", (code: number | null) => {
-                        if (code !== 0) return
-                        appliedUpdates(action.cwd, action.updates)
-                            .then(async (updates) => {
-                                if (updates.length > 0) await postReceive({ repo: action.repo, updates })
-                            })
+                        // `applied` comes from git's own report-status, so a ref a later push moves again is still
+                        // reported here, and a ref git declined (non-fast-forward, failing hook) is not.
+                        if (code !== 0 || action.applied.length === 0) return
+                        Promise.resolve()
+                            .then(() => postReceive({ repo: action.repo, updates: action.applied }))
                             .catch((error: unknown) =>
                                 console.warn(`[node-git-server] postReceive failed for ${action.repo}:`, error)
                             )

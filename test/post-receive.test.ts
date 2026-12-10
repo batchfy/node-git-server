@@ -2,7 +2,8 @@ import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import http from "node:http"
-import { execFile } from "node:child_process"
+import { execFile, execFileSync } from "node:child_process"
+import { Readable, Writable } from "node:stream"
 import { promisify } from "node:util"
 import type { AddressInfo } from "node:net"
 
@@ -470,6 +471,125 @@ describe("postReceive", () => {
                 updates: [{ ref: "refs/heads/fresh", last: ZERO, commit: fresh }],
             })
             expect(f.calls).toHaveLength(2)
+        })
+    })
+
+    describe("reads every ref of the command list, and only what git reports it applied", () => {
+        /** Encodes one pkt-line. */
+        const pkt = (line: string) => (line.length + 4).toString(16).padStart(4, "0") + line
+
+        /**
+         * POSTs `chunks` to `git-receive-pack` through `repos.handle`, each one a separate `data` event as a
+         * slow network delivers it, and resolves with the response body.
+         */
+        function postReceivePack(repos: Git, chunks: Buffer[]): Promise<string> {
+            const req = Object.assign(Readable.from(chunks), {
+                method: "POST",
+                url: "/doom/git-receive-pack",
+                headers: {},
+            })
+            const out: Buffer[] = []
+            const res = Object.assign(
+                new Writable({
+                    write(chunk: Buffer, _encoding, callback) {
+                        out.push(chunk)
+                        callback()
+                    },
+                }),
+                { statusCode: 200, setHeader: () => undefined }
+            )
+            return new Promise((resolve) => {
+                res.on("finish", () => resolve(Buffer.concat(out).toString("latin1")))
+                repos.handle(req as unknown as http.IncomingMessage, res as unknown as http.ServerResponse)
+            })
+        }
+
+        /** A receive-pack request creating each of `refs` at `sha`: the command list, its flush, then the pack. */
+        function createRequest(srcDir: string, sha: string, refs: string[], caps: string): Buffer {
+            const commands = refs.map((ref, i) => pkt(`${ZERO} ${sha} ${ref}${i === 0 ? `\0${caps}` : ""}\n`))
+            const pack = execFileSync("git", ["pack-objects", "--stdout", "--revs"], { cwd: srcDir, input: `${sha}\n` })
+            return Buffer.concat([Buffer.from(commands.join("") + "0000", "latin1"), pack])
+        }
+
+        test("ref names containing `00` reach the events and postReceive whole", async () => {
+            const f = (fx = await setup())
+            const seen: string[] = []
+            f.repos.on("push", (push) => {
+                seen.push(`push ${push.branch} ${push.update.ref}`)
+                push.accept()
+            })
+            f.repos.on("tag", (tag) => {
+                seen.push(`tag ${tag.version} ${tag.update.ref}`)
+                tag.accept()
+            })
+            const sha = await f.commit("a.txt", "a")
+            await git(f.srcDir, "branch", "fix-1001")
+            await git(f.srcDir, "tag", "v2.00")
+
+            expect(await gitCode(f.srcDir, "push", f.url, "fix-1001", "v2.00")).toBe(0)
+            await vi.waitFor(() => expect(f.calls).toHaveLength(1))
+
+            expect(seen.sort()).toEqual(["push fix-1001 refs/heads/fix-1001", "tag v2.00 refs/tags/v2.00"])
+            expect(f.calls[0].updates).toEqual([
+                { ref: "refs/heads/fix-1001", last: ZERO, commit: sha },
+                { ref: "refs/tags/v2.00", last: ZERO, commit: sha },
+            ])
+        })
+
+        test("a command list split across request chunks: every ref is reported, not only the first chunk's", async () => {
+            const f = (fx = await setup())
+            const sha = await f.commit("a.txt", "a")
+            const body = createRequest(f.srcDir, sha, ["refs/heads/a", "refs/heads/b"], "report-status")
+            // Split inside the second command's pkt-line, so the first chunk holds one whole command.
+            const cut = body.indexOf("refs/heads/b")
+
+            const response = await postReceivePack(f.repos, [body.subarray(0, cut), body.subarray(cut)])
+            await vi.waitFor(() => expect(f.calls).toHaveLength(1))
+
+            expect(response).toContain("ok refs/heads/a")
+            expect(response).toContain("ok refs/heads/b")
+            expect(f.calls[0].updates).toEqual([
+                { ref: "refs/heads/a", last: ZERO, commit: sha },
+                { ref: "refs/heads/b", last: ZERO, commit: sha },
+            ])
+        })
+
+        test("a client that asks for no report-status: the ref lands, but postReceive is not called for it", async () => {
+            const f = (fx = await setup())
+            const sha = await f.commit("a.txt", "a")
+
+            const response = await postReceivePack(f.repos, [createRequest(f.srcDir, sha, ["refs/heads/quiet"], "")])
+            expect(response).not.toContain("ok refs/heads/quiet")
+            expect(await git(f.bareDir, "rev-parse", "refs/heads/quiet")).toBe(sha)
+
+            // The next real push is the first call: nothing was recorded for the unreported one.
+            await git(f.srcDir, "push", f.url, "main")
+            expect(await f.nextCall()).toEqual({
+                repo: "doom",
+                updates: [{ ref: "refs/heads/main", last: ZERO, commit: sha }],
+            })
+            expect(f.calls).toHaveLength(1)
+        })
+
+        test("a ref another push moves again before the callback runs is still reported for this push", async () => {
+            const f = (fx = await setup())
+            const first = await f.commit("a.txt", "a")
+            await git(f.srcDir, "push", f.url, "main")
+            await f.nextCall()
+
+            // Stands in for a second push landing right after this one: the hook runs before git-receive-pack
+            // exits, and moves main back, so a read-back of the refs at exit sees the other push's sha.
+            const hook = path.join(f.bareDir, "hooks", "post-receive")
+            fs.writeFileSync(hook, `#!/bin/sh\nexec git update-ref refs/heads/main ${first}\n`, { mode: 0o755 })
+            const second = await f.commit("b.txt", "b")
+            expect(await gitCode(f.srcDir, "push", f.url, "main")).toBe(0)
+            await vi.waitFor(() => expect(f.calls).toHaveLength(2))
+
+            expect(f.calls[1]).toEqual({
+                repo: "doom",
+                updates: [{ ref: "refs/heads/main", last: first, commit: second }],
+            })
+            expect(await git(f.bareDir, "rev-parse", "refs/heads/main")).toBe(first)
         })
     })
 
