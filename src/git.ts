@@ -300,6 +300,45 @@ export class Git extends EventEmitter implements GitEvents {
     }
 
     /**
+     * Asks `authenticate` (when set) whether this request may run `service` on `repo`. Resolves true when it
+     * may; otherwise it has already answered 401 and resolves false. Never resolves when `authenticate` never
+     * answers, e.g. `user()` on a request without credentials, which itself answers the 401.
+     */
+    private async authorized(
+        req: http.IncomingMessage,
+        res: http.ServerResponse,
+        repo: string,
+        service: string
+    ): Promise<boolean> {
+        const authenticate = this.authenticate
+        if (!authenticate) return true
+        const user = (callback?: (username?: string, password?: string) => void) =>
+            callback
+                ? basicAuth(req, res, callback)
+                : new Promise<[string | undefined, string | undefined]>((resolve) =>
+                      basicAuth(req, res, (u, p) => resolve([u, p]))
+                  )
+        const error = await new Promise<Error | undefined | void>((resolve) => {
+            const promise = authenticate(
+                {
+                    type: this.getType(service),
+                    repo: parseGitName(repo),
+                    user: user as unknown as GitAuthenticateOptions["user"],
+                    headers: req.headers,
+                },
+                resolve
+            )
+            if (promise instanceof Promise) promise.then(resolve, resolve)
+        })
+        if (!error) return true
+        res.setHeader("Content-Type", "text/plain")
+        res.setHeader("WWW-Authenticate", 'Basic realm="authorization needed"')
+        res.writeHead(401)
+        res.end(String(error))
+        return false
+    }
+
+    /**
      * Handle incoming HTTP requests with a connect-style middleware
      * @param req - http request object
      * @param res - http response object
@@ -309,7 +348,7 @@ export class Git extends EventEmitter implements GitEvents {
             (req: http.IncomingMessage, res: http.ServerResponse) => boolean | void | Promise<boolean | void>
         > = [
             // GET /:repo/info/refs
-            (req, res) => {
+            async (req, res) => {
                 if (req.method !== "GET") return false
 
                 const u = new URL(req.url ?? "", "http://localhost")
@@ -333,46 +372,8 @@ export class Git extends EventEmitter implements GitEvents {
                     return
                 }
 
-                const repoName = parseGitName(m[1])
-                const next = (error?: Error | void) => {
-                    if (error) {
-                        res.setHeader("Content-Type", "text/plain")
-                        res.setHeader("WWW-Authenticate", 'Basic realm="authorization needed"')
-                        res.writeHead(401)
-                        res.end(typeof error === "string" ? error : error.toString())
-                        return
-                    }
-                    return infoResponse(this, repo, service as ServiceString, req, res)
-                }
-
-                // check if the repo is authenticated
-                if (this.authenticate) {
-                    const type = this.getType(service)
-                    const headers = req.headers
-                    const user = (callback?: (username?: string, password?: string) => void) =>
-                        callback
-                            ? basicAuth(req, res, callback)
-                            : new Promise<[string | undefined, string | undefined]>((resolve) =>
-                                  basicAuth(req, res, (u, p) => resolve([u, p]))
-                              )
-
-                    const promise = this.authenticate(
-                        {
-                            type,
-                            repo: repoName,
-                            user: user as unknown as GitAuthenticateOptions["user"],
-                            headers,
-                        },
-                        (error?: Error) => next(error)
-                    )
-
-                    if (promise instanceof Promise) {
-                        return void promise.then(next).catch(next)
-                    }
-                    return
-                }
-
-                return next()
+                if (await this.authorized(req, res, repo, service))
+                    infoResponse(this, repo, service as ServiceString, req, res)
             },
             // GET /:repo/HEAD
             async (req, res) => {
@@ -443,6 +444,9 @@ export class Git extends EventEmitter implements GitEvents {
                     res.end("service not available")
                     return
                 }
+
+                // A client can POST here without asking info/refs first, so this request must pass `authenticate` too.
+                if (!(await this.authorized(req, res, repo, service))) return
 
                 res.setHeader("content-type", "application/x-git-" + service + "-result")
                 noCache(res)
