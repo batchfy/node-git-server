@@ -165,35 +165,29 @@ export class Service extends HttpDuplex {
                         respStream.push(chunk)
                         callback()
                     },
+                    // Runs once every chunk of git's output has passed through `transform`, so the trailing log
+                    // messages can neither be pushed after EOF nor cut off output still buffered under backpressure.
+                    flush: (callback) => {
+                        if (this.logs.length > 0) {
+                            while (this.logs.length > 0) {
+                                respStream.push(this.logs.pop())
+                            }
+                            respStream.push(Buffer.from("0000"))
+                        }
+                        callback()
+                    },
                 })
 
                 ;(respStream as unknown as { log: Service["log"] }).log = this.log.bind(this)
 
-                this.emit("response", respStream, function endResponse() {
-                    respStream.push(Buffer.from("0000"))
-                    respStream.push(null)
-                })
+                this.emit("response", respStream)
 
-                // `end: false` keeps respStream open after git exits so the exit handler
-                // can append any buffered log messages before closing the connection.
-                ps.stdout.pipe(respStream, { end: false }).pipe(res)
+                ps.stdout.pipe(respStream).pipe(res)
 
                 buffered.pipe(ps.stdin)
                 buffered.resume()
 
-                // `close`, not `exit`: `exit` can fire before git's stdout is drained, and the late output would
-                // then be pushed onto the already-ended response (ERR_STREAM_PUSH_AFTER_EOF).
-                ps.on("close", (code: number | null) => {
-                    if (this.logs.length > 0) {
-                        while (this.logs.length > 0) {
-                            respStream.push(this.logs.pop())
-                        }
-                        respStream.push(Buffer.from("0000"))
-                    }
-                    respStream.push(null)
-
-                    this.emit("exit", code)
-                })
+                ps.on("close", (code: number | null) => this.emit("exit", code))
             })
         })
 
