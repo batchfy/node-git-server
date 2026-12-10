@@ -48,12 +48,12 @@ function pktLines(buf: Buffer): Buffer[] | undefined {
 }
 
 /**
- * The branch and tag updates of a receive-pack request's command list (`<old> <new> <ref>`, the first one
- * followed by `\0<capabilities>`), or undefined until the whole list has arrived.
+ * The ref updates of a receive-pack request's command list (`<old> <new> <ref>`, the first one followed by
+ * `\0<capabilities>`), or undefined until the whole list has arrived.
  */
 function parseCommands(buf: Buffer): RefUpdate[] | undefined {
     return pktLines(buf)?.flatMap((line) => {
-        const m = /^([0-9a-f]+) ([0-9a-f]+) (refs\/(?:heads|tags)\/[^\0\n]+)/.exec(line.toString("utf8"))
+        const m = /^([0-9a-f]+) ([0-9a-f]+) (refs\/[^\0\n]+)/.exec(line.toString("utf8"))
         return m ? [{ ref: m[3], last: m[1], commit: m[2] }] : []
     })
 }
@@ -70,7 +70,9 @@ function reportedRefs(out: Buffer): Set<string> {
     const report = sideband
         ? (pktLines(Buffer.concat(outer.filter((l) => l[0] === 1).map((l) => l.subarray(1)))) ?? [])
         : outer
-    return new Set(report.map((l) => /^ok (\S+)/.exec(l.toString("utf8"))?.[1]).filter((r) => r !== undefined))
+    // Everything after "ok " but the final LF: a ref name may hold Unicode whitespace, which `\S` would cut at.
+    const lines = report.map((l) => l.toString("utf8").replace(/\n$/, ""))
+    return new Set(lines.filter((l) => l.startsWith("ok ")).map((l) => l.slice(3)))
 }
 
 export class Service extends HttpDuplex {
@@ -120,10 +122,10 @@ export class Service extends HttpDuplex {
 
         if (encoding && decoder[encoding]) {
             // data is compressed with gzip or deflate
-            req.pipe(decoder[encoding]()).pipe(ts).pipe(buffered)
+            req.pipe(decoder[encoding]()).pipe(ts)
         } else {
             // data is not compressed
-            req.pipe(ts).pipe(buffered)
+            req.pipe(ts)
         }
 
         const authorization = req.headers["authorization"]
@@ -136,36 +138,39 @@ export class Service extends HttpDuplex {
         }
 
         if (this.service === "receive-pack") {
-            // The command list may span several chunks, so wait for its closing flush-pkt before parsing.
+            // The command list may span several chunks, so read up to its closing flush-pkt before parsing, and
+            // only then pipe into the paused `buffered`: piped earlier, a list larger than the streams' buffers
+            // stalls under backpressure before its flush arrives, and the push is never accepted.
             let head = Buffer.alloc(0)
             const onData = (chunk: Buffer) => {
                 head = Buffer.concat([head, chunk])
                 const updates = parseCommands(head)
                 if (!updates) return
+                ts.pause()
                 ts.off("data", onData)
+                buffered.write(head)
+                ts.pipe(buffered)
                 this.updates = updates
                 for (const update of updates) {
                     this.update = update
                     this.last = update.last
                     this.commit = update.commit
-                    const name = update.ref.replace(/^refs\/(heads|tags)\//, "")
-                    if (update.ref.startsWith("refs/heads/")) {
-                        this.branch = name
-                        this.evName = "push"
-                    } else {
-                        this.version = name
+                    if (update.ref.startsWith("refs/tags/")) {
+                        this.version = update.ref.slice("refs/tags/".length)
                         this.evName = "tag"
+                    } else {
+                        // Any other ref (`refs/notes/*`, `refs/for/*`) is a push too, so a listener can refuse it.
+                        this.branch = update.ref.replace(/^refs\/heads\//, "")
+                        this.evName = "push"
                     }
                     this.emit("header", update)
                 }
-                // A list with no branch or tag still needs a header, or the request is never accepted.
-                if (updates.length === 0) {
-                    this.evName = "tag"
-                    this.emit("header", undefined)
-                }
+                // An empty list moves no ref, so there is nothing for a listener to allow or refuse.
+                if (updates.length === 0) this.accept()
             }
             ts.on("data", onData)
         } else {
+            ts.pipe(buffered)
             ts.once("data", (chunk: Buffer | string) => {
                 const m = String(chunk).match(new RegExp(uploadPackHeader))
                 if (!m) return

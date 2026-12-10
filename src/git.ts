@@ -30,8 +30,8 @@ export type RepoDirResolver = (dir?: string) => string | Promise<string>
 export type AuthenticateCallback = (error?: Error) => void | Promise<void>
 
 /**
- * The in-process counterpart of git's `post-receive` hook: runs once per `git push` (branches and
- * tags alike) after the repo's refs have moved, with the `(last, commit, ref)` updates it applied.
+ * The in-process counterpart of git's `post-receive` hook: runs once per `git push` (branches, tags and
+ * any other ref alike) after the repo's refs have moved, with the `(last, commit, ref)` updates it applied.
  * The updates are the ones git's own report-status says it applied, so a push from a client that asks for
  * no report (every git, libgit2, JGit and isomorphic-git client asks) does not call it.
  * The client is not kept waiting on it, so it may be slow. It is fail-tolerant: a throw or rejection
@@ -73,8 +73,8 @@ export interface TagData extends HttpDuplex {
 export interface PushData extends HttpDuplex {
     repo: string // The string that defines the repo
     commit: string // The string that defines the commit sha
-    branch: string // The string that defines the branch
-    update: RefUpdate // The full ref update: `refs/heads/<branch>`, its old and new sha
+    branch: string // The branch, or the full ref name for a ref outside refs/heads (e.g. `refs/notes/commits`)
+    update: RefUpdate // The full ref update: `refs/heads/<branch>` (or any non-tag ref), its old and new sha
 }
 
 /**

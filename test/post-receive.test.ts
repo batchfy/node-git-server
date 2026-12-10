@@ -571,6 +571,99 @@ describe("postReceive", () => {
             expect(f.calls).toHaveLength(1)
         })
 
+        test("a command list larger than the stream buffers (2000 refs in 8 KiB chunks) is parsed and pushed whole", async () => {
+            const f = (fx = await setup())
+            const sha = await f.commit("a.txt", "a")
+            // ~205 KB of commands: the request streams hold ~128 KB before they pause, so this is past them.
+            const refs = Array.from({ length: 2000 }, (_, i) => `refs/heads/b${i}`)
+            const body = createRequest(f.srcDir, sha, refs, "report-status")
+            expect(body.length).toBeGreaterThan(200 * 1024)
+            const chunks: Buffer[] = []
+            for (let i = 0; i < body.length; i += 8192) chunks.push(body.subarray(i, i + 8192))
+
+            const response = postReceivePack(f.repos, chunks)
+            await vi.waitFor(() => expect(f.calls).toHaveLength(1), { timeout: 5000 })
+
+            expect(f.calls[0].updates).toEqual(refs.map((ref) => ({ ref, last: ZERO, commit: sha })))
+            expect(await response).toContain("ok refs/heads/b1999")
+            expect(await git(f.bareDir, "rev-parse", "refs/heads/b1999")).toBe(sha)
+        })
+
+        test("ref names with Unicode whitespace (U+00A0, U+3000) are reported whole", async () => {
+            const f = (fx = await setup())
+            const sha = await f.commit("a.txt", "a")
+            await git(f.srcDir, "branch", "release\u00a0candidate")
+            await git(f.srcDir, "tag", "v\u30001")
+
+            expect(await gitCode(f.srcDir, "push", f.url, "release\u00a0candidate", "v\u30001")).toBe(0)
+            await vi.waitFor(() => expect(f.calls).toHaveLength(1))
+
+            expect(f.calls[0].updates).toEqual([
+                { ref: "refs/heads/release\u00a0candidate", last: ZERO, commit: sha },
+                { ref: "refs/tags/v\u30001", last: ZERO, commit: sha },
+            ])
+        })
+
+        test("a ref outside heads and tags is a `push` event with its real update, never a fake `tag`", async () => {
+            const f = (fx = await setup())
+            const seen: unknown[] = []
+            f.repos.on("tag", (tag) => {
+                seen.push(["tag", tag.update.ref])
+                tag.accept()
+            })
+            f.repos.on("push", (push) => {
+                seen.push(["push", push.branch, { ...push.update }])
+                push.accept()
+            })
+            await f.commit("a.txt", "a")
+            await git(f.srcDir, "push", f.url, "main")
+            await f.nextCall()
+            seen.length = 0
+            await git(f.srcDir, "notes", "add", "-m", "a note")
+            const notes = await git(f.srcDir, "rev-parse", "refs/notes/commits")
+
+            expect(await gitCode(f.srcDir, "push", f.url, "refs/notes/commits")).toBe(0)
+
+            const update = { ref: "refs/notes/commits", last: ZERO, commit: notes }
+            expect(await f.nextCall()).toEqual({ repo: "doom", updates: [update] })
+            expect(seen).toEqual([["push", "refs/notes/commits", update]])
+        })
+
+        test("a `push` listener can still refuse a ref outside heads and tags", async () => {
+            const f = (fx = await setup())
+            f.repos.on("push", (push) => {
+                if (push.update.ref.startsWith("refs/heads/")) push.accept()
+                else push.reject(403, "only branches")
+            })
+            await f.commit("a.txt", "a")
+            await git(f.srcDir, "push", f.url, "main")
+            await f.nextCall()
+            await git(f.srcDir, "notes", "add", "-m", "a note")
+
+            expect(await gitCode(f.srcDir, "push", f.url, "refs/notes/commits")).not.toBe(0)
+            expect(await gitCode(f.bareDir, "rev-parse", "--verify", "refs/notes/commits")).not.toBe(0)
+            expect(f.calls).toHaveLength(1)
+        })
+
+        test("an empty command list emits no event and moves nothing", async () => {
+            const f = (fx = await setup())
+            const events: string[] = []
+            f.repos.on("tag", (tag) => {
+                events.push("tag")
+                tag.accept()
+            })
+            f.repos.on("push", (push) => {
+                events.push("push")
+                push.accept()
+            })
+
+            await postReceivePack(f.repos, [Buffer.from("0000")])
+
+            expect(events).toEqual([])
+            expect(await git(f.bareDir, "for-each-ref")).toBe("")
+            expect(f.calls).toHaveLength(0)
+        })
+
         test("a ref another push moves again before the callback runs is still reported for this push", async () => {
             const f = (fx = await setup())
             const first = await f.commit("a.txt", "a")

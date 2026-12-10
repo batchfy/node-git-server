@@ -66,11 +66,12 @@ const repos = new Git(
 
 `push` and `tag` events also carry `update`, the full ref update the event is about —
 `{ ref: "refs/heads/main", last: "<sha before>", commit: "<sha after>" }` — the same shape
-`postReceive` receives.
+`postReceive` receives. A ref outside `refs/heads` and `refs/tags` (e.g. `refs/notes/commits`) is a
+`push` event too, with `branch` set to the full ref name, so a listener can refuse it.
 
 `push` fires before git has received anything, so it can only accept or reject. For work that
-needs the pushed commits to be in the repo, pass `postReceive`. It runs once per push (branches
-and tags alike) after the refs have moved, with only the updates git actually applied. The client
+needs the pushed commits to be in the repo, pass `postReceive`. It runs once per push (any refs:
+branches, tags, notes) after the refs have moved, with only the updates git actually applied. The client
 is not kept waiting on it, so it may be slow, and it is fail-tolerant: a throw or rejection only
 logs a warning.
 
