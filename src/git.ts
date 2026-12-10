@@ -7,6 +7,7 @@ import { EventEmitter } from "node:events"
 
 import { HttpDuplex } from "./http-duplex.js"
 import { parseGitName, createAction, infoResponse, basicAuth, noCache } from "./util.js"
+import type { RefUpdate } from "./service.js"
 import type { ServiceString } from "./types.js"
 
 const services: ServiceString[] = ["upload-pack", "receive-pack"]
@@ -28,6 +29,16 @@ export type RepoDirResolver = (dir?: string) => string | Promise<string>
  */
 export type AuthenticateCallback = (error?: Error) => void | Promise<void>
 
+/**
+ * The in-process counterpart of git's `post-receive` hook: runs once per `git push` (branches, tags and
+ * any other ref alike) after the repo's refs have moved, with the `(last, commit, ref)` updates it applied.
+ * The updates are the ones git's own report-status says it applied, so a push from a client that asks for
+ * no report (every git, libgit2, JGit and isomorphic-git client asks) does not call it.
+ * The client is not kept waiting on it, so it may be slow. It is fail-tolerant: a throw or rejection
+ * only logs a warning — the push has already landed and the server keeps serving.
+ */
+export type PostReceiveCallback = (data: ReceiveData) => void | Promise<void>
+
 export interface GitOptions {
     autoCreate?: boolean
     authenticate?: (
@@ -35,6 +46,7 @@ export interface GitOptions {
         callback: AuthenticateCallback
     ) => void | Promise<Error | undefined | void> | undefined
     checkout?: boolean
+    postReceive?: PostReceiveCallback
 }
 
 export interface GitAuthenticateOptions {
@@ -52,6 +64,7 @@ export interface TagData extends HttpDuplex {
     repo: string // The string that defines the repo
     commit: string // The string that defines the commit sha
     version: string // The string that defines the tag being pushed
+    update: RefUpdate // The full ref update: `refs/tags/<version>`, its old and new sha
 }
 
 /**
@@ -60,7 +73,8 @@ export interface TagData extends HttpDuplex {
 export interface PushData extends HttpDuplex {
     repo: string // The string that defines the repo
     commit: string // The string that defines the commit sha
-    branch: string // The string that defines the branch
+    branch: string // The branch, or the full ref name for a ref outside refs/heads (e.g. `refs/notes/commits`)
+    update: RefUpdate // The full ref update: `refs/heads/<branch>` (or any non-tag ref), its old and new sha
 }
 
 /**
@@ -69,6 +83,12 @@ export interface PushData extends HttpDuplex {
 export interface FetchData extends HttpDuplex {
     repo: string // The string that defines the repo
     commit: string //  The string that defines the commit sha
+}
+
+/** What `postReceive` is handed: the ref updates of one push that the repo now reflects. */
+export interface ReceiveData {
+    repo: string // The string that defines the repo
+    updates: RefUpdate[] // Never empty; a ref git declined (e.g. a non-fast-forward) is left out
 }
 
 /**
@@ -155,6 +175,7 @@ export class Git extends EventEmitter implements GitEvents {
 
     autoCreate: boolean
     checkout: boolean | undefined
+    postReceive: PostReceiveCallback | undefined
     server: https.Server | http.Server | undefined
 
     /**
@@ -164,6 +185,7 @@ export class Git extends EventEmitter implements GitEvents {
      * @param options.autoCreate - By default, repository targets will be created if they don't exist. You can disable that behavior with `options.autoCreate = false`
      * @param options.authenticate - a function that has the following arguments ({ type, repo, user, headers }, next) and will be called when a request comes through if set
      * @param options.checkout - If `opts.checkout` is true, create and expect checked-out repos instead of bare repos
+     * @param options.postReceive - an async callback run once per push after the refs have moved; see {@link PostReceiveCallback}
      */
     constructor(repoDir: string | RepoDirResolver, options: GitOptions = {}) {
         super()
@@ -180,6 +202,7 @@ export class Git extends EventEmitter implements GitEvents {
 
         this.autoCreate = options.autoCreate !== false
         this.checkout = options.checkout
+        this.postReceive = options.postReceive
     }
 
     /**
@@ -277,6 +300,45 @@ export class Git extends EventEmitter implements GitEvents {
     }
 
     /**
+     * Asks `authenticate` (when set) whether this request may run `service` on `repo`. Resolves true when it
+     * may; otherwise it has already answered 401 and resolves false. Never resolves when `authenticate` never
+     * answers, e.g. `user()` on a request without credentials, which itself answers the 401.
+     */
+    private async authorized(
+        req: http.IncomingMessage,
+        res: http.ServerResponse,
+        repo: string,
+        service: string
+    ): Promise<boolean> {
+        const authenticate = this.authenticate
+        if (!authenticate) return true
+        const user = (callback?: (username?: string, password?: string) => void) =>
+            callback
+                ? basicAuth(req, res, callback)
+                : new Promise<[string | undefined, string | undefined]>((resolve) =>
+                      basicAuth(req, res, (u, p) => resolve([u, p]))
+                  )
+        const error = await new Promise<Error | undefined | void>((resolve) => {
+            const promise = authenticate(
+                {
+                    type: this.getType(service),
+                    repo: parseGitName(repo),
+                    user: user as unknown as GitAuthenticateOptions["user"],
+                    headers: req.headers,
+                },
+                resolve
+            )
+            if (promise instanceof Promise) promise.then(resolve, resolve)
+        })
+        if (!error) return true
+        res.setHeader("Content-Type", "text/plain")
+        res.setHeader("WWW-Authenticate", 'Basic realm="authorization needed"')
+        res.writeHead(401)
+        res.end(String(error))
+        return false
+    }
+
+    /**
      * Handle incoming HTTP requests with a connect-style middleware
      * @param req - http request object
      * @param res - http response object
@@ -286,7 +348,7 @@ export class Git extends EventEmitter implements GitEvents {
             (req: http.IncomingMessage, res: http.ServerResponse) => boolean | void | Promise<boolean | void>
         > = [
             // GET /:repo/info/refs
-            (req, res) => {
+            async (req, res) => {
                 if (req.method !== "GET") return false
 
                 const u = new URL(req.url ?? "", "http://localhost")
@@ -310,46 +372,8 @@ export class Git extends EventEmitter implements GitEvents {
                     return
                 }
 
-                const repoName = parseGitName(m[1])
-                const next = (error?: Error | void) => {
-                    if (error) {
-                        res.setHeader("Content-Type", "text/plain")
-                        res.setHeader("WWW-Authenticate", 'Basic realm="authorization needed"')
-                        res.writeHead(401)
-                        res.end(typeof error === "string" ? error : error.toString())
-                        return
-                    }
-                    return infoResponse(this, repo, service as ServiceString, req, res)
-                }
-
-                // check if the repo is authenticated
-                if (this.authenticate) {
-                    const type = this.getType(service)
-                    const headers = req.headers
-                    const user = (callback?: (username?: string, password?: string) => void) =>
-                        callback
-                            ? basicAuth(req, res, callback)
-                            : new Promise<[string | undefined, string | undefined]>((resolve) =>
-                                  basicAuth(req, res, (u, p) => resolve([u, p]))
-                              )
-
-                    const promise = this.authenticate(
-                        {
-                            type,
-                            repo: repoName,
-                            user: user as unknown as GitAuthenticateOptions["user"],
-                            headers,
-                        },
-                        (error?: Error) => next(error)
-                    )
-
-                    if (promise instanceof Promise) {
-                        return void promise.then(next).catch(next)
-                    }
-                    return
-                }
-
-                return next()
+                if (await this.authorized(req, res, repo, service))
+                    infoResponse(this, repo, service as ServiceString, req, res)
             },
             // GET /:repo/HEAD
             async (req, res) => {
@@ -361,6 +385,8 @@ export class Git extends EventEmitter implements GitEvents {
                 if (/\.\./.test(m[1])) return false
 
                 const repo = m[1]
+                // Reads the repo (and with `autoCreate` creates it), so it needs the same check as a fetch.
+                if (!(await this.authorized(req, res, repo, "upload-pack"))) return
 
                 const next = async () => {
                     const file = await this.dirMap(path.join(repo, "HEAD"))
@@ -421,6 +447,9 @@ export class Git extends EventEmitter implements GitEvents {
                     return
                 }
 
+                // A client can POST here without asking info/refs first, so this request must pass `authenticate` too.
+                if (!(await this.authorized(req, res, repo, service))) return
+
                 res.setHeader("content-type", "application/x-git-" + service + "-result")
                 noCache(res)
 
@@ -442,6 +471,21 @@ export class Git extends EventEmitter implements GitEvents {
                         if (!anyListeners) action.accept()
                     }
                 })
+
+                // git-receive-pack only runs once the push is accepted, and its exit means the refs are final.
+                const postReceive = this.postReceive
+                if (postReceive && service === "receive-pack") {
+                    action.once("exit", (code: number | null) => {
+                        // `applied` comes from git's own report-status, so a ref a later push moves again is still
+                        // reported here, and a ref git declined (non-fast-forward, failing hook) is not.
+                        if (code !== 0 || action.applied.length === 0) return
+                        Promise.resolve()
+                            .then(() => postReceive({ repo: action.repo, updates: action.applied }))
+                            .catch((error: unknown) =>
+                                console.warn(`[node-git-server] postReceive failed for ${action.repo}:`, error)
+                            )
+                    })
+                }
             },
             // reject unsupported methods
             (req, res) => {
