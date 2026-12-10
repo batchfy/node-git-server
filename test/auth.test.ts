@@ -23,7 +23,7 @@ const pkt = (line: string) => (line.length + 4).toString(16).padStart(4, "0") + 
  * The POST endpoints run git itself, so they must ask `authenticate` exactly like `info/refs` does: a client can
  * skip the `info/refs` request and POST straight to `git-receive-pack` / `git-upload-pack`.
  */
-describe("authenticate guards the POST endpoints, not only info/refs", () => {
+describe("authenticate guards every endpoint that reads or writes a repo, not only info/refs", () => {
     let root: string
     let repos: Git
     let base: string
@@ -108,6 +108,36 @@ describe("authenticate guards the POST endpoints, not only info/refs", () => {
         expect(res.status).toBe(401)
         expect(await res.text()).not.toContain("PACK")
         expect(events).toEqual([])
+    })
+
+    test("GET /:repo/HEAD without credentials gets 401 and not the default branch; with them, HEAD is served", async () => {
+        const anonymous = await fetch(`${base}.git/HEAD`)
+        expect(anonymous.status).toBe(401)
+        expect(await anonymous.text()).not.toContain("refs/heads")
+
+        const signedIn = await fetch(`${base}.git/HEAD`, { headers: basic("root:root") })
+        expect(signedIn.status).toBe(200)
+        expect(await signedIn.text()).toBe("ref: refs/heads/main\n")
+        expect(asked).toEqual([
+            { type: "fetch", repo: "doom" },
+            { type: "fetch", repo: "doom" },
+        ])
+    })
+
+    test("with autoCreate, GET /:repo/HEAD without credentials gets 401 and creates no repo", async () => {
+        const dir = path.join(root, "auto")
+        const auto = new Git(dir, { autoCreate: true, authenticate: (_options, next) => next(new Error("no")) })
+        await new Promise<void>((resolve) => auto.listen(0, { type: "http" }, resolve))
+        try {
+            const port = (auto.server?.address() as AddressInfo).port
+            const res = await fetch(`http://localhost:${port}/newrepo/HEAD`)
+
+            expect(res.status).toBe(401)
+            expect(fs.existsSync(path.join(dir, "newrepo.git"))).toBe(false)
+            expect(await auto.exists("newrepo")).toBe(false)
+        } finally {
+            await auto.close()
+        }
     })
 
     test("with the right credentials the same POSTs are asked about as push/fetch on the repo, and go through", async () => {

@@ -385,6 +385,8 @@ export class Git extends EventEmitter implements GitEvents {
                 if (/\.\./.test(m[1])) return false
 
                 const repo = m[1]
+                // Reads the repo (and with `autoCreate` creates it), so it needs the same check as a fetch.
+                if (!(await this.authorized(req, res, repo, "upload-pack"))) return
 
                 const next = async () => {
                     const file = await this.dirMap(path.join(repo, "HEAD"))
