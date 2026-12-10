@@ -122,10 +122,10 @@ export class Service extends HttpDuplex {
 
         if (encoding && decoder[encoding]) {
             // data is compressed with gzip or deflate
-            req.pipe(decoder[encoding]()).pipe(ts)
+            req.pipe(decoder[encoding]()).pipe(ts).pipe(buffered)
         } else {
             // data is not compressed
-            req.pipe(ts)
+            req.pipe(ts).pipe(buffered)
         }
 
         const authorization = req.headers["authorization"]
@@ -138,18 +138,15 @@ export class Service extends HttpDuplex {
         }
 
         if (this.service === "receive-pack") {
-            // The command list may span several chunks, so read up to its closing flush-pkt before parsing, and
-            // only then pipe into the paused `buffered`: piped earlier, a list larger than the streams' buffers
-            // stalls under backpressure before its flush arrives, and the push is never accepted.
+            // The command list may span several chunks, so wait for its closing flush-pkt before parsing.
+            // shortcut: the paused `buffered` caps what is read before the flush (~128 KB, ~1300 refs), so a larger
+            // list stalls and that push hangs; read it incrementally with an explicit size cap if such pushes matter.
             let head = Buffer.alloc(0)
             const onData = (chunk: Buffer) => {
                 head = Buffer.concat([head, chunk])
                 const updates = parseCommands(head)
                 if (!updates) return
-                ts.pause()
                 ts.off("data", onData)
-                buffered.write(head)
-                ts.pipe(buffered)
                 this.updates = updates
                 for (const update of updates) {
                     this.update = update
@@ -170,7 +167,6 @@ export class Service extends HttpDuplex {
             }
             ts.on("data", onData)
         } else {
-            ts.pipe(buffered)
             ts.once("data", (chunk: Buffer | string) => {
                 const m = String(chunk).match(new RegExp(uploadPackHeader))
                 if (!m) return

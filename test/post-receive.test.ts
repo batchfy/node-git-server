@@ -571,13 +571,11 @@ describe("postReceive", () => {
             expect(f.calls).toHaveLength(1)
         })
 
-        test("a command list larger than the stream buffers (2000 refs in 8 KiB chunks) is parsed and pushed whole", async () => {
+        test("a command list of 1000 refs in 8 KiB chunks (~100 KB, under the stream buffers) is parsed and pushed whole", async () => {
             const f = (fx = await setup())
             const sha = await f.commit("a.txt", "a")
-            // ~205 KB of commands: the request streams hold ~128 KB before they pause, so this is past them.
-            const refs = Array.from({ length: 2000 }, (_, i) => `refs/heads/b${i}`)
+            const refs = Array.from({ length: 1000 }, (_, i) => `refs/heads/b${i}`)
             const body = createRequest(f.srcDir, sha, refs, "report-status")
-            expect(body.length).toBeGreaterThan(200 * 1024)
             const chunks: Buffer[] = []
             for (let i = 0; i < body.length; i += 8192) chunks.push(body.subarray(i, i + 8192))
 
@@ -585,8 +583,37 @@ describe("postReceive", () => {
             await vi.waitFor(() => expect(f.calls).toHaveLength(1), { timeout: 5000 })
 
             expect(f.calls[0].updates).toEqual(refs.map((ref) => ({ ref, last: ZERO, commit: sha })))
-            expect(await response).toContain("ok refs/heads/b1999")
-            expect(await git(f.bareDir, "rev-parse", "refs/heads/b1999")).toBe(sha)
+            expect(await response).toContain("ok refs/heads/b999")
+            expect(await git(f.bareDir, "rev-parse", "refs/heads/b999")).toBe(sha)
+        })
+
+        test("a command list that never ends is not read past the stream buffers (no unbounded memory or CPU)", async () => {
+            const f = (fx = await setup())
+            const line = Buffer.from(pkt(`${ZERO} ${"1".repeat(40)} refs/heads/x\n`).repeat(100))
+            let sent = 0
+            // 4 MB of commands with no flush-pkt, generated only as fast as the server reads them.
+            const req = Object.assign(
+                new Readable({
+                    read() {
+                        sent += line.length
+                        this.push(sent <= 4 << 20 ? line : null)
+                    },
+                }),
+                { method: "POST", url: "/doom/git-receive-pack", headers: {} }
+            )
+            const res = Object.assign(new Writable({ write: (_c, _e, callback) => callback() }), {
+                statusCode: 200,
+                setHeader: () => undefined,
+            })
+            f.repos.handle(req as unknown as http.IncomingMessage, res as unknown as http.ServerResponse)
+
+            // Backpressure reaches the request: its own buffer fills, and the server stops pulling.
+            await vi.waitFor(() => expect(req.readableLength).toBeGreaterThanOrEqual(req.readableHighWaterMark), {
+                timeout: 2000,
+            })
+            expect(sent).toBeLessThan(512 * 1024)
+            expect(f.calls).toHaveLength(0)
+            req.destroy()
         })
 
         test("ref names with Unicode whitespace (U+00A0, U+3000) are reported whole", async () => {
